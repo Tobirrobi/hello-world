@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Stimmgerät</title>
+<style>
+:root{color-scheme:dark;--bg:#0f1012;--ink:#f1f1f1;--dim:#666971;--line:#2c2e34;--ok:#35d07f;--off:#ff8c42}
+@media (prefers-color-scheme:light){:root{color-scheme:light;--bg:#fbfbfa;--ink:#141414;--dim:#96989e;--line:#dcdde1;--ok:#0f9f4f;--off:#e0610e}}
+*{box-sizing:border-box;margin:0;min-width:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.3 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:clamp(14px,3.5vh,32px);padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+#note{display:grid;grid-template-columns:1fr auto 1fr;grid-template-rows:1fr 1fr;width:100%;font-size:min(40vw,30vh);font-weight:600;line-height:1}
+#nn{grid-column:2;grid-row:1/3}
+#acc{grid-column:3;grid-row:1;font-size:.42em;padding:.12em 0 0 .06em}
+#oct{grid-column:3;grid-row:2;align-self:end;font-size:.28em;font-weight:500;padding:0 0 .14em .1em;color:var(--dim)}
+#hz{font-size:clamp(22px,6.5vw,32px);font-weight:500}
+.w{width:min(100%,520px)}
+#meter{position:relative;height:clamp(44px,9vh,64px);margin-top:6px}
+#tk{position:absolute;inset:0;display:flex;justify-content:space-between;align-items:center}
+#tk i{width:2px;height:28%;background:var(--line);border-radius:1px}
+#tk i:first-child,#tk i:last-child{height:50%}
+#tk i:nth-child(6){height:100%;background:var(--dim)}
+#zone{position:absolute;inset:0 45.5%;background:var(--ok);opacity:.16;border-radius:6px}
+#nd{position:absolute;inset:0;transition:transform .12s linear}
+#nd::after{content:"";position:absolute;left:50%;top:-8px;bottom:-8px;width:4px;margin-left:-2px;border-radius:2px;background:var(--dim)}
+#lab,#scale{display:flex;justify-content:space-between;align-items:baseline;color:var(--dim)}
+#ct{font-size:clamp(18px,5vw,24px);color:var(--ink)}
+#scale{font-size:clamp(13px,3.6vw,17px);margin-top:clamp(8px,3vh,28px)}
+#scale .on{color:var(--ink);font-weight:700}
+body.ok #note,body.ok #ct,body.ok #scale .on{color:var(--ok)}
+body.ok #nd::after{background:var(--ok)}
+body.lo #nd::after,body.hi #nd::after{background:var(--off)}
+body.lo #lo,body.hi #hi{color:var(--off)}
+body.idle #note,body.idle #hz,body.idle #ct,body.idle #nd{opacity:.35}
+#start{position:fixed;inset:0;border:0;background:var(--bg);color:var(--ink);font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;cursor:pointer}
+#start[hidden]{display:none}
+#start b{font-size:clamp(28px,8vw,40px);font-weight:600}
+#start span{color:var(--dim);max-width:32ch;text-align:center}
+</style>
+</head>
+<body>
+<div id="note"><span id="nn">–</span><span id="acc"></span><span id="oct"></span></div>
+<div id="hz">– Hz</div>
+<div id="meter" class="w"><div id="zone"></div><div id="tk"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div id="nd"></div></div>
+<div id="lab" class="w"><span id="lo">zu tief</span><span id="ct">– ct</span><span id="hi">zu hoch</span></div>
+<div id="scale" class="w"><span>C</span><span>C♯</span><span>D</span><span>D♯</span><span>E</span><span>F</span><span>F♯</span><span>G</span><span>G♯</span><span>A</span><span>A♯</span><span>B</span></div>
+<button id="start" type="button"><b>Start</b><span id="msg">Braucht Zugriff aufs Mikrofon</span></button>
+<script>
+{
+/*det*/
+const A4=440,MIN_F=50,MAX_F=1500,K=0.93,CLARITY=0.9,GATE=0.003,HP=40,LP=800;
+// McLeod Pitch Method (normalisierte Autokorrelation, feste Fensterlänge)
+function makeDetector(sr){
+  const tMin=Math.floor(sr/MAX_F),tMax=Math.ceil(sr/MIN_F),W=Math.round(sr*0.045);
+  let size=2048;while(size<W+tMax+sr*0.02)size*=2;
+  const ah=1/(1+2*Math.PI*HP/sr),al=1-Math.exp(-2*Math.PI*LP/sr);
+  const n=new Float64Array(tMax+1);
+  function detect(x){
+    const L=W+tMax,off=x.length-L;
+    let mean=0;
+    for(let i=off;i<x.length;i++)mean+=x[i];
+    mean/=L;
+    let ss=0;
+    for(let i=off;i<x.length;i++){const v=x[i]-mean;ss+=v*v}
+    if(Math.sqrt(ss/L)<GATE)return 0;
+    // Hochpass gegen Rumpeln, Tiefpass betont den Grundton gegenüber Obertönen
+    let h=0,px=x[0],y=0;
+    for(let i=0;i<x.length;i++){h=ah*(h+x[i]-px);px=x[i];y+=al*(h-y);x[i]=y}
+    let e0=0;
+    for(let j=0;j<W;j++)e0+=x[off+j]*x[off+j];
+    let et=e0;
+    for(let t=0;t<=tMax;t++){
+      if(t>0){const a=x[off+t-1],b=x[off+t+W-1];et+=b*b-a*a}
+      let r=0;
+      for(let j=0;j<W;j++)r+=x[off+j]*x[off+j+t];
+      const m=e0+et;
+      n[t]=m>0?2*r/m:0;
+    }
+    let t=1;
+    while(t<=tMax&&n[t]>0)t++;
+    const peaks=[];let top=0;
+    while(t<=tMax){
+      while(t<=tMax&&n[t]<=0)t++;
+      let p=-1;
+      while(t<=tMax&&n[t]>0){if(p<0||n[t]>n[p])p=t;t++}
+      if(p>=tMin&&p<tMax){peaks.push(p);if(n[p]>top)top=n[p]}
+    }
+    if(!peaks.length||top<CLARITY)return 0;
+    const p=peaks.find(q=>n[q]>=K*top);
+    if(n[p]<CLARITY)return 0;
+    const a=n[p-1],b=n[p],c=n[p+1],d=a-2*b+c;
+    const f=sr/(p+(d<0?0.5*(a-c)/d:0));
+    return f>=MIN_F&&f<=MAX_F?f:0;
+  }
+  return {size,detect};
+}
+/*det-end*/
+
+const NAMES=['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'],IN_TUNE=4;
+const $=id=>document.getElementById(id);
+const nn=$('nn'),acc=$('acc'),oct=$('oct'),hz=$('hz'),ct=$('ct'),nd=$('nd'),notes=$('scale').children,btn=$('start'),msg=$('msg');
+let ac=null,an=null,mic=null,det=null,buf=null,busy=false,again=false,looping=false,hist=[],lastHit=-1e9,lastRun=0,cur=-1;
+
+function median(a){const s=[...a].sort((p,q)=>p-q);return s[s.length>>1]}
+
+function show(f){
+  const m=69+12*Math.log2(f/A4),k=Math.round(m),c=(m-k)*100,i=((k%12)+12)%12,name=NAMES[i],r=Math.round(c);
+  nn.textContent=name[0];
+  acc.textContent=name.slice(1);
+  oct.textContent=Math.floor(k/12)-1;
+  hz.textContent=f.toFixed(1)+' Hz';
+  ct.textContent=(r>0?'+':r<0?'−':'±')+Math.abs(r)+' ct';
+  nd.style.transform='translateX('+Math.max(-50,Math.min(50,c)).toFixed(2)+'%)';
+  document.body.className=Math.abs(r)<=IN_TUNE?'ok':c<0?'lo':'hi';
+  if(i!==cur){if(cur>=0)notes[cur].classList.remove('on');notes[i].classList.add('on');cur=i}
+}
+
+function loop(t){
+  if(!ac){looping=false;return}
+  requestAnimationFrame(loop);
+  if(t-lastRun<40)return;
+  lastRun=t;
+  an.getFloatTimeDomainData(buf);
+  const f=det.detect(buf);
+  if(f){
+    if(t-lastHit>250)hist=[];
+    lastHit=t;
+    hist.push(f);
+    if(hist.length>5)hist.shift();
+    if(hist.length>=3)show(median(hist));
+  }else if(t-lastHit>1200&&document.body.className!=='idle'){
+    document.body.className='idle';
+  }
+}
+
+async function wake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+
+async function start(){
+  if(busy||ac)return;
+  const AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    msg.textContent='Hier gibt es keinen Mikrofonzugriff. Öffne die Seite direkt im Browser.';
+    return;
+  }
+  busy=true;
+  msg.textContent='Mikrofon wird gestartet …';
+  const ctx=new AC();
+  ctx.resume().catch(()=>{});
+  let stream;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  }catch(e){
+    ctx.close().catch(()=>{});
+    msg.textContent=e&&e.name==='NotAllowedError'?'Kein Mikrofonzugriff. Bitte erlauben und nochmal tippen.':'Mikrofon lässt sich nicht starten. Nochmal tippen.';
+    btn.hidden=false;
+    busy=false;
+    return;
+  }
+  if(document.visibilityState==='hidden'){
+    stream.getTracks().forEach(tr=>tr.stop());
+    ctx.close().catch(()=>{});
+    again=true;
+    busy=false;
+    return;
+  }
+  det=makeDetector(ctx.sampleRate);
+  an=ctx.createAnalyser();
+  an.fftSize=det.size;
+  an.smoothingTimeConstant=0;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const mute=ctx.createGain();
+  mute.gain.value=0;
+  an.connect(mute);
+  mute.connect(ctx.destination);
+  buf=new Float32Array(det.size);
+  mic=stream;
+  ac=ctx;
+  ctx.resume().catch(()=>{});
+  btn.hidden=true;
+  busy=false;
+  wake();
+  if(!looping){looping=true;requestAnimationFrame(loop)}
+}
+
+// Im Hintergrund Mikrofon freigeben, beim Zurückkommen wieder starten
+function stop(){
+  if(mic){mic.getTracks().forEach(tr=>tr.stop());mic=null}
+  if(ac){ac.close().catch(()=>{});ac=null}
+}
+
+btn.addEventListener('click',start);
+document.addEventListener('pointerup',()=>{if(ac&&ac.state!=='running')ac.resume().catch(()=>{})});
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='hidden'){if(ac){stop();again=true}}
+  else if(again){again=false;start()}
+});
+// In der Android-App (#app) direkt loslegen
+if(location.hash==='#app')start();
+}
+</script>
+</body>
+</html>
